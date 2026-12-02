@@ -1,0 +1,198 @@
+#!/bin/sh
+# ghswitch: switch GitHub accounts for gh and git together.
+# https://github.com/wizardengineer/ghswitch
+set -eu
+
+CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/ghswitch
+ACCOUNTS=$CONFIG_DIR/accounts
+GITCONFIG=$CONFIG_DIR/gitconfig
+TAB=$(printf '\t')
+
+usage() {
+  cat <<EOF
+usage: ghswitch [<profile> | list | status | init | help]
+
+  ghswitch              switch to the next profile (toggles between two)
+  ghswitch <profile>    switch to a profile, by profile name or GitHub login
+  ghswitch list         list profiles; * marks gh's active account
+  ghswitch status       show gh's active account and git's identity here
+  ghswitch init         create the accounts file from gh's logged-in accounts
+                        and include ghswitch's git config from ~/.gitconfig
+
+Profiles, one per line of $ACCOUNTS:
+  <profile> <login> <email> [name]
+EOF
+}
+
+die() {
+  echo "ghswitch: $*" >&2
+  exit 1
+}
+
+# Logins gh holds a token for on github.com; only the active one with "active".
+gh_logins() {
+  filter='.hosts["github.com"][]?'
+  if [ "${1:-}" = active ]; then filter="$filter | select(.active)"; fi
+  "$GH" auth status --hostname github.com --json hosts --jq "$filter | .login" 2>/dev/null || true
+}
+
+# The accounts file as tab-separated rows: profile, login, email, name.
+rows() {
+  [ -f "$ACCOUNTS" ] || die "no accounts file at $ACCOUNTS; run: ghswitch init"
+  awk -v OFS="$TAB" '
+    /^[[:space:]]*(#|$)/ { next }
+    NF < 3 {
+      printf "ghswitch: %s:%d: expected <profile> <login> <email> [name]\n", FILENAME, FNR > "/dev/stderr"
+      exit 1
+    }
+    {
+      name = $2
+      if (NF > 3) {
+        name = $0
+        sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", name)
+        sub(/[[:space:]]+$/, "", name)
+      }
+      print $1, $2, $3, name
+    }' "$ACCOUNTS"
+}
+
+# A git config value in double quotes, so #, ; and spaces survive.
+quote() {
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
+}
+
+switch_to() {
+  row=$(printf '%s\n' "$all" | awk -F "$TAB" -v want="$1" '$1 == want || $2 == want { print; exit }')
+  [ -n "$row" ] || die "no profile or login \"$1\" in $ACCOUNTS"
+  IFS=$TAB read -r profile login email name <<EOF
+$row
+EOF
+
+  out=$("$GH" auth switch --hostname github.com --user "$login" 2>&1) ||
+    die "$out (log in with: gh auth login)"
+
+  mkdir -p "$CONFIG_DIR"
+  tmp=$(mktemp "$GITCONFIG.XXXXXX")
+  cat >"$tmp" <<EOF
+# Written by ghswitch for profile "$profile"; rewritten on every switch.
+[user]
+	name = $(quote "$name")
+	email = $(quote "$email")
+# The empty helper drops earlier credential helpers (osxkeychain, libsecret, ...)
+# for GitHub, so git asks gh, which answers with the active account's token.
+[credential "https://github.com"]
+	helper =
+	helper = !$GH auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !$GH auth git-credential
+EOF
+  mv "$tmp" "$GITCONFIG"
+
+  [ "$(cd / && git config --get user.email)" = "$email" ] ||
+    die "git ignores $GITCONFIG: ~/.gitconfig must include it after any [user] section; run: ghswitch init"
+  echo "Switched to $profile ($login)"
+  status
+}
+
+toggle() {
+  active=$(gh_logins active)
+  [ -n "$active" ] || die "can't read gh's active account; ghswitch needs gh 2.81+ and gh auth login"
+  switch_to "$(printf '%s\n' "$all" | awk -F "$TAB" -v cur="$active" '
+    { profile[NR] = $1; if ($2 == cur) at = NR }
+    END { print profile[at % NR + 1] }')"
+}
+
+list() {
+  active=$(gh_logins active)
+  printf '%s\n' "$all" | awk -F "$TAB" -v cur="$active" '
+    { row[NR] = $0; if (length($1) > w1) w1 = length($1); if (length($2) > w2) w2 = length($2) }
+    END {
+      fmt = "%s %-" w1 "s  %-" w2 "s  %s <%s>\n"
+      for (i = 1; i <= NR; i++) {
+        split(row[i], f, "\t")
+        printf fmt, (f[2] == cur ? "*" : " "), f[1], f[2], f[4], f[3]
+      }
+    }'
+}
+
+status() {
+  active=$(gh_logins active)
+  echo "gh:  ${active:-unknown (ghswitch needs gh 2.81+ and gh auth login)}"
+  echo "git: $(git config user.name || true) <$(git config user.email || true)>"
+  if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+    echo "ghswitch: GH_TOKEN or GITHUB_TOKEN is set in this shell and overrides gh's active account" >&2
+  fi
+}
+
+# One accounts line per logged-in login, with its no-reply email and profile name.
+write_accounts() {
+  echo "# <profile> <login> <email> [name]. Rename profiles freely (personal, work, ...)."
+  for login in $1; do
+    "$GH" api "users/$login" --jq \
+      '[.login, .login, "\(.id)+\(.login)@users.noreply.github.com", (.name // .login)] | join(" ")' ||
+      return 1
+  done
+}
+
+init() {
+  if [ -f "$ACCOUNTS" ]; then
+    echo "Keeping $ACCOUNTS"
+  else
+    logins=$(gh_logins)
+    [ -n "$logins" ] || die "gh has no github.com accounts (or is older than 2.81); log in with: gh auth login"
+    mkdir -p "$CONFIG_DIR"
+    tmp=$(mktemp "$ACCOUNTS.XXXXXX")
+    if ! write_accounts "$logins" >"$tmp"; then
+      rm -f "$tmp"
+      die "couldn't look up the accounts on GitHub"
+    fi
+    mv "$tmp" "$ACCOUNTS"
+    echo "Wrote $ACCOUNTS"
+  fi
+
+  target=${GIT_CONFIG_GLOBAL:-$HOME/.gitconfig}
+  # shellcheck disable=SC2088 # a literal ~ for git to expand, so the line works on any machine
+  case $GITCONFIG in
+    "$HOME"/*) ref="~/${GITCONFIG#"$HOME"/}" ;;
+    *) ref=$GITCONFIG ;;
+  esac
+  if git config --global --get-all include.path | grep -qxF -e "$ref" -e "$GITCONFIG"; then
+    echo "Keeping the include of $ref in $target"
+  else
+    printf '\n# Added by ghswitch. Keep it last so it overrides [user] above.\n[include]\n\tpath = %s\n' \
+      "$ref" >>"$target"
+    echo "Included $ref from $target"
+  fi
+
+  all=$(rows)
+  echo
+  list
+  echo
+  echo "Edit $ACCOUNTS to rename profiles or change emails, then run: ghswitch <profile>"
+}
+
+if [ $# -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+case ${1:-} in
+  help | -h | --help)
+    usage
+    exit 0
+    ;;
+  -*)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+GH=$(command -v gh) || die "GitHub CLI (gh) not found: https://cli.github.com"
+
+case ${1:-} in
+  init) init ;;
+  status) status ;;
+  list) all=$(rows) && list ;;
+  "") all=$(rows) && toggle ;;
+  *) all=$(rows) && switch_to "$1" ;;
+esac
